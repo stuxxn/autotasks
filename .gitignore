@@ -9,6 +9,9 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 
+# Tool workspace
+.autotasks/
+
 # Build artifacts
 build/
 dist/

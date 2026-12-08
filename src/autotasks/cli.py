@@ -7,6 +7,9 @@ from typing import Annotated, Literal
 from cyclopts import App, Parameter
 from cyclopts.argument import ArgumentCollection
 from cyclopts.config import Toml
+from rich.logging import RichHandler
+
+from autotasks import dev
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
@@ -47,6 +50,16 @@ _CONFIG = _CliRedirectedToml(path="autotasks.toml", root_keys=["autotasks"])
 
 app = App(config=_CONFIG)
 
+
+@app.command
+def run(name: str) -> None:
+    """Run a self-contained task by name."""
+    print(f"[run] task {name!r}: not implemented yet")
+
+
+app.command(dev.dev_dummy)
+app.command(dev.dev_async)
+
 _LOG_LEVELS = logging.getLevelNamesMapping()
 
 
@@ -73,23 +86,31 @@ def launcher(
         bool,
         Parameter(help="Report what would be done without executing anything."),
     ] = False,
+    workspace: Annotated[
+        Path,
+        Parameter(help="Working directory for task artifacts; created if missing."),
+    ] = Path(".autotasks"),
 ) -> None:
     """Run self-contained tasks."""
     _CONFIG.path = config  # follows a file-sourced `config` key (one hop)
-    logging.basicConfig(level=_LOG_LEVELS[loglevel])
-    logging.getLogger(__name__).debug(
-        "global options: config=%s verbose=%d loglevel=%s dry_run=%s",
-        config,
-        verbose,
-        loglevel,
-        dry_run,
+    logging.basicConfig(
+        level=_LOG_LEVELS[loglevel],
+        format="%(message)s",
+        datefmt="[%X]",
+        handlers=[RichHandler(rich_tracebacks=True)],
     )
+    try:
+        workspace.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        app.error_console.print(f"Error: cannot create workspace {workspace}: {error}")
+        raise SystemExit(2) from error
+
+    logging.getLogger(__name__).debug(
+        "global options: config=%s verbose=%d loglevel=%s dry_run=%s workspace=%s",
+        config, verbose, loglevel,
+        dry_run, workspace
+    )  # fmt: skip
     app(tokens)
-
-
-@app.command
-def dev_dummy(target: str) -> None:
-    print(f"Hello target - {target}")
 
 
 def main() -> None:
