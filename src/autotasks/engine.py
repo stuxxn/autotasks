@@ -1,5 +1,6 @@
 """Task orchestration: resolve a task by name and run its phases."""
 
+import asyncio
 import logging
 import tomllib
 from collections.abc import Mapping, Sequence
@@ -7,11 +8,17 @@ from pathlib import Path
 from typing import Any, Final
 
 from pydantic import ValidationError
+from rich.console import Console
 
 from autotasks import task
 from autotasks.executer import LocalExecuter
+from autotasks.target import TargetTask
 
 _LOGGER = logging.getLogger(__name__)
+
+# Failures of individual runs during multi-target fan-out are reported
+# here — in red, like the CLI's own errors — without aborting the rest.
+_ERROR_CONSOLE = Console(stderr=True, style="red")
 
 # Config keys that must not be set from the config file: `workspace` is
 # resolved by the CLI, `task_name` is the registry identity.
@@ -54,7 +61,7 @@ def _invalid_parameters(name: str, error: ValidationError) -> task.TaskError:
     return task.TaskError(f"invalid parameters for task {name!r}: {problems}")
 
 
-async def run_task(
+async def prepare_task(
     name: str,
     overrides: Mapping[str, Any],
     *,
@@ -62,8 +69,14 @@ async def run_task(
     force: bool,
     workspace: Path,
     config_path: Path,
-) -> None:
-    """Resolve ``name`` and run its phases, aborting on the first failure."""
+) -> task.TaskBase[Any]:
+    """Resolve ``name``, merge parameters, construct, and prepare the task.
+
+    The ``Parameters`` model applies field defaults, coerces string values to
+    the declared types, and reports missing required fields. ``prepare()``
+    validates and materializes inputs (e.g. the target file) — with
+    ``dry_run=True`` nothing is written.
+    """
     load_tasks()
     cls = task.get_task(name)
     fields = cls.Parameters.model_fields
@@ -81,8 +94,6 @@ async def run_task(
 
     values = {**param_values, **overrides}
     try:
-        # The model applies field defaults, coerces string values to the
-        # declared types, and reports missing required fields.
         parameters = cls.Parameters(**values)
     except ValidationError as error:
         raise _invalid_parameters(name, error) from error
@@ -101,7 +112,11 @@ async def run_task(
     except (task.TaskError, OSError) as error:
         msg = f"preparing task {name!r} failed: {error}"
         raise task.TaskError(msg) from error
+    return instance
 
+
+async def _run_phases(instance: task.TaskBase, name: str) -> None:
+    """Run the task's phases in order, aborting on the first failure."""
     for phase in ("setup", "run", "postprocess"):
         _LOGGER.info("[%s] ▶ %s", name, phase)
         try:
@@ -110,6 +125,140 @@ async def run_task(
             msg = f"phase {phase!r} failed: {error}"
             raise task.TaskError(msg) from error
         _LOGGER.info("[%s] ✓ %s", name, phase)
+
+
+async def _run_target(
+    name: str,
+    index: int,
+    total: int,
+    target: str,
+    overrides: Mapping[str, Any],
+    *,
+    dry_run: bool,
+    force: bool,
+    workspace: Path,
+    config_path: Path,
+    target_filename: str | None = None,
+) -> bool:
+    """Run a single fan-out target; return ``True`` if it failed.
+
+    The red failure report does not raise, so the caller can continue with
+    the remaining targets. ``target_filename``, if given, overrides the
+    materialized target file's name (used for per-run files in parallel
+    mode).
+    """
+    _LOGGER.info("[%s] ▶ run %d/%d (target: %r)", name, index + 1, total, target)
+    run_overrides = {**overrides, "target": target}
+    if target_filename is not None:
+        run_overrides["target_filename"] = target_filename
+    try:
+        run_instance = await prepare_task(
+            name,
+            run_overrides,
+            dry_run=dry_run,
+            force=force,
+            workspace=workspace,
+            config_path=config_path,
+        )
+        await _run_phases(run_instance, name)
+    except task.TaskError as error:
+        _ERROR_CONSOLE.print(
+            f"✗ [{name}] run {index + 1}/{total} (target: {target!r}) failed: {error}",
+            markup=False,
+            highlight=False,
+        )
+        return True
+    return False
+
+
+async def run_task(
+    name: str,
+    overrides: Mapping[str, Any],
+    *,
+    dry_run: bool,
+    force: bool,
+    workspace: Path,
+    config_path: Path,
+    parallel: int = 1,
+) -> None:
+    """Resolve ``name`` and run its phases, aborting on the first failure.
+
+    Target-taking tasks with ``support_multi_target = False`` run once per
+    non-blank line of the given target; each run gets a freshly prepared
+    instance with ``target`` set to that line. With ``parallel > 1`` up to
+    ``parallel`` of those runs execute concurrently (each with its own
+    materialized target file); failing runs are reported and skipped, and
+    the overall run fails at the end if any run failed.
+    """
+    if parallel < 1:
+        raise task.TaskError(f"--parallel must be at least 1, got {parallel}")
+    instance = await prepare_task(
+        name,
+        overrides,
+        dry_run=dry_run,
+        force=force,
+        workspace=workspace,
+        config_path=config_path,
+    )
+
+    runs = instance.target_runs() if isinstance(instance, TargetTask) else None
+    if runs is None:
+        await _run_phases(instance, name)
+        return
+    if not runs:
+        _LOGGER.warning("no targets given; task %r will not run", name)
+        return
+
+    # Per run the line wins as `target`; a possibly config-supplied
+    # `target_file` is cleared to keep the model's exactly-one rule valid.
+    base = {**overrides, "target_file": None}
+    total = len(runs)
+
+    if parallel > 1:
+        # Concurrent runs must not share the materialized target file, so
+        # each one gets <stem>-<n><suffix> (target-1.txt, target-2.txt, ...).
+        target_path = Path(instance.parameters.target_filename)
+        failed = 0
+        semaphore = asyncio.Semaphore(parallel)
+
+        async def run_one(index: int, target: str) -> None:
+            nonlocal failed
+            async with semaphore:
+                unique = str(target_path.with_stem(f"{target_path.stem}-{index + 1}"))
+                if await _run_target(
+                    name,
+                    index,
+                    total,
+                    target,
+                    base,
+                    dry_run=dry_run,
+                    force=force,
+                    workspace=workspace,
+                    config_path=config_path,
+                    target_filename=unique,
+                ):
+                    failed += 1
+
+        async with asyncio.TaskGroup() as task_group:
+            for index, target in enumerate(runs):
+                task_group.create_task(run_one(index, target))
+    else:
+        failed = 0
+        for index, target in enumerate(runs):
+            failed += await _run_target(
+                name,
+                index,
+                total,
+                target,
+                base,
+                dry_run=dry_run,
+                force=force,
+                workspace=workspace,
+                config_path=config_path,
+            )
+
+    if failed:
+        raise task.TaskError(f"{failed}/{total} run(s) failed for task {name!r}")
 
 
 def load_tasks() -> None:

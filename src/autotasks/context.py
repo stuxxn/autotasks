@@ -8,8 +8,6 @@ from pathlib import Path
 class Globals:
     """Global option values, refreshed by the meta launcher on every run."""
 
-    dry_run: bool = False
-    force: bool = False
     workspace: Path = Path(".autotasks")
     config_path: Path = Path("autotasks.toml")
 
