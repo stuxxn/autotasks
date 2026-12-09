@@ -1,7 +1,7 @@
 [project]
 name = "autotasks"
 version = "0.1.0"
-description = "Run self-contained tasks in three phases: setup, run, postprocess."
+description = "Run self-contained tasks in phases: setup, run, postprocess, finalize."
 requires-python = ">=3.12"
 dependencies = [
     "cyclopts>=5.7.3",

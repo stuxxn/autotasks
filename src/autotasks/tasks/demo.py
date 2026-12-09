@@ -37,7 +37,7 @@ class Demo(TargetTask["Demo.Parameters"]):
         await self.exec("cp {{ target_copy }} {{ task_result }}/target.txt")
         await self.exec("touch {{ workspace }}/stamp.txt", artifact="stamp.txt")
 
-    async def postprocess(self):
+    async def postprocess(self) -> None:
 
         await self.exec("false")
 

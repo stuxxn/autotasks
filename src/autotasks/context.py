@@ -10,6 +10,7 @@ class Globals:
 
     workspace: Path = Path(".autotasks")
     config_path: Path = Path("autotasks.toml")
+    tasks_dir: Path | None = None
 
 
 GLOBALS = Globals()

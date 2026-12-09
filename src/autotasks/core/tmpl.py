@@ -13,13 +13,20 @@ from typing import Any
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 
+def _filename(value: str | Path) -> str:
+    """``filename`` filter: the final path component (``pathlib`` ``.name``)."""
+    return Path(value).name
+
+
 def _environment(loader: FileSystemLoader | None = None) -> Environment:
     """Return the environment used for all task template rendering."""
-    return Environment(
+    environment = Environment(
         loader=loader,
         undefined=StrictUndefined,
         autoescape=False,
     )
+    environment.filters["filename"] = _filename
+    return environment
 
 
 def render_string(template: str, context: Mapping[str, Any] | None = None) -> str:

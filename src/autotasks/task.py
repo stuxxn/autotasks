@@ -1,14 +1,16 @@
 """Task base class and registry.
 
-Tasks are self-contained units that run in three phases: setup, run, and
-postprocess. A task declares its parameters as an inner pydantic
-``Parameters`` model, renders its commands through Jinja2 templates (see
-`autotasks.core.tmpl`), and executes them via an injected executer.
+Tasks are self-contained units that run in three per-run phases (setup, run,
+postprocess) plus a once-per-invocation ``finalize``. A task declares its
+parameters as an inner pydantic ``Parameters`` model, renders its commands
+through Jinja2 templates (see `autotasks.core.tmpl`), and executes them via
+an injected executer.
 """
 
 import difflib
 import logging
 import shlex
+import sys
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -47,7 +49,7 @@ class UnknownTaskError(TaskError):
 
 
 class TaskBase(ABC, Generic[ParametersT]):
-    """Base class for self-contained tasks running in three phases.
+    """Base class for self-contained tasks running in phases.
 
     Task parameters are declared as an inner pydantic ``Parameters`` model
     (tasks without parameters inherit the empty base model); the engine
@@ -83,6 +85,17 @@ class TaskBase(ABC, Generic[ParametersT]):
 
     async def postprocess(self) -> None:  # noqa: B027 - intentional no-op hook
         """Collect results and clean up; the default implementation does nothing."""
+
+    async def finalize(self) -> None:  # noqa: B027 - intentional no-op hook
+        """Run once per invocation, after all runs (and their postprocesses).
+
+        In a multi-target fan-out, finalize sees the base context (parameters,
+        config variables, framework directories such as ``task_raw`` /
+        ``task_result`` / ``tmp``) — not per-run values or per-run exports —
+        and runs even when some runs failed, so it can aggregate the results
+        that exist. A plain (non-fan-out) run executes it as the fourth phase
+        on the same instance, exports included.
+        """
 
     def __init__(
         self,
@@ -120,20 +133,35 @@ class TaskBase(ABC, Generic[ParametersT]):
         context.setdefault("task_raw", str(self.task_raw))
         context.setdefault("task_result", str(self.task_result))
         context.setdefault("tmp", str(self.tmp))
+        module_file = getattr(sys.modules.get(type(self).__module__), "__file__", None)
+        if module_file is not None:
+            # Directory the task class was imported from; external tasks use
+            # it (as ``{{ task_dir }}``) to reach helper scripts next to them.
+            context.setdefault("task_dir", str(Path(module_file).parent))
         context.update(self._exports)
         return context
 
     def export(self, key: str, value: Any) -> None:
-        """Make ``value`` available to later templates as ``{{ key }}``."""
-        self._exports[key] = value
+        """Make ``value`` available to later templates as ``{{ key }}``.
+
+        Strings are rendered eagerly in the current context, so a template
+        like ``"{{ task_raw }}/out.json"`` is stored in its final form —
+        Jinja2 renders in a single pass and would leave placeholders inside
+        an exported value unresolved.
+        """
+        self._exports[key] = self._render(value) if isinstance(value, str) else value
 
     def _skip_artifact(self, artifact: str | Path | None) -> bool:
         """Whether to skip execution because ``artifact`` already exists."""
-        if artifact is None:
-            return False
+        if artifact is None or not str(artifact).strip():
+            return False  # an empty artifact means "none"
         path = Path(artifact)
         if not path.is_absolute():
-            path = self.workspace / path
+            # Prefer the documented workspace-relative resolution, but fall
+            # back to the path as written: values rendered from framework
+            # directories (e.g. task_raw) already carry the workspace prefix.
+            candidate = self.workspace / path
+            path = candidate if candidate.exists() else path
         if path.exists() and not self.force:
             _LOGGER.info("artifact exists, skipping: %s", path)
             return True
@@ -166,6 +194,10 @@ class TaskBase(ABC, Generic[ParametersT]):
         Returns the rendered command, or ``None`` if the command was skipped
         because its artifact already exists.
         """
+        if artifact is not None:
+            # The artifact is a template like any other (rendering needs no
+            # execution), so exported report paths pass through verbatim.
+            artifact = self._render(str(artifact))
         if self._skip_artifact(artifact):
             return None
         return self._render(template)
@@ -190,9 +222,11 @@ class TaskBase(ABC, Generic[ParametersT]):
 
         Args:
             template: Jinja2 template producing the command.
-            artifact: Path of the artifact this command produces, resolved
-                relative to ``workspace`` when relative. If it already exists
-                and ``force`` is not set, the command is skipped.
+            artifact: Template producing the path of the artifact this
+                command produces; rendered like ``template``, and a relative
+                path resolves against ``workspace`` when the path as written
+                does not exist. If it already exists and ``force`` is not
+                set, the command is skipped.
             check: Raise ``TaskError`` on a non-zero exit code.
 
         Raises:

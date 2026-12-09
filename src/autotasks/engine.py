@@ -10,7 +10,7 @@ from typing import Any, Final
 from pydantic import ValidationError
 from rich.console import Console
 
-from autotasks import task
+from autotasks import loader, task
 from autotasks.executer import LocalExecuter
 from autotasks.target import TargetTask
 
@@ -69,6 +69,7 @@ async def prepare_task(
     force: bool,
     workspace: Path,
     config_path: Path,
+    tasks_dir: Path | None = None,
 ) -> task.TaskBase[Any]:
     """Resolve ``name``, merge parameters, construct, and prepare the task.
 
@@ -77,7 +78,7 @@ async def prepare_task(
     validates and materializes inputs (e.g. the target file) — with
     ``dry_run=True`` nothing is written.
     """
-    load_tasks()
+    load_tasks(tasks_dir)
     cls = task.get_task(name)
     fields = cls.Parameters.model_fields
     variables = _load_variables(config_path, name)
@@ -115,16 +116,21 @@ async def prepare_task(
     return instance
 
 
+async def _run_phase(instance: task.TaskBase, name: str, phase: str) -> None:
+    """Run a single phase, logging start and success."""
+    _LOGGER.info("[%s] ▶ %s", name, phase)
+    try:
+        await getattr(instance, phase)()
+    except (task.TaskError, OSError) as error:
+        msg = f"phase {phase!r} failed: {error}"
+        raise task.TaskError(msg) from error
+    _LOGGER.info("[%s] ✓ %s", name, phase)
+
+
 async def _run_phases(instance: task.TaskBase, name: str) -> None:
-    """Run the task's phases in order, aborting on the first failure."""
+    """Run the task's per-run phases in order, aborting on the first failure."""
     for phase in ("setup", "run", "postprocess"):
-        _LOGGER.info("[%s] ▶ %s", name, phase)
-        try:
-            await getattr(instance, phase)()
-        except (task.TaskError, OSError) as error:
-            msg = f"phase {phase!r} failed: {error}"
-            raise task.TaskError(msg) from error
-        _LOGGER.info("[%s] ✓ %s", name, phase)
+        await _run_phase(instance, name, phase)
 
 
 async def _run_target(
@@ -139,6 +145,7 @@ async def _run_target(
     workspace: Path,
     config_path: Path,
     target_filename: str | None = None,
+    tasks_dir: Path | None = None,
 ) -> bool:
     """Run a single fan-out target; return ``True`` if it failed.
 
@@ -159,6 +166,7 @@ async def _run_target(
             force=force,
             workspace=workspace,
             config_path=config_path,
+            tasks_dir=tasks_dir,
         )
         await _run_phases(run_instance, name)
     except task.TaskError as error:
@@ -180,6 +188,7 @@ async def run_task(
     workspace: Path,
     config_path: Path,
     parallel: int = 1,
+    tasks_dir: Path | None = None,
 ) -> None:
     """Resolve ``name`` and run its phases, aborting on the first failure.
 
@@ -199,11 +208,13 @@ async def run_task(
         force=force,
         workspace=workspace,
         config_path=config_path,
+        tasks_dir=tasks_dir,
     )
 
     runs = instance.target_runs() if isinstance(instance, TargetTask) else None
     if runs is None:
         await _run_phases(instance, name)
+        await _run_phase(instance, name, "finalize")
         return
     if not runs:
         _LOGGER.warning("no targets given; task %r will not run", name)
@@ -236,6 +247,7 @@ async def run_task(
                     workspace=workspace,
                     config_path=config_path,
                     target_filename=unique,
+                    tasks_dir=tasks_dir,
                 ):
                     failed += 1
 
@@ -255,18 +267,37 @@ async def run_task(
                 force=force,
                 workspace=workspace,
                 config_path=config_path,
+                tasks_dir=tasks_dir,
             )
 
+    # Finalize runs once after all runs, on the base instance (base context:
+    # no per-run values or exports). It also runs when some runs failed, so
+    # it can aggregate whatever results exist; if it fails on top of failed
+    # runs, the runs summary stays the primary error.
+    finalize_failed = False
+    try:
+        await _run_phase(instance, name, "finalize")
+    except task.TaskError:
+        if not failed:
+            raise
+        finalize_failed = True
+
     if failed:
-        raise task.TaskError(f"{failed}/{total} run(s) failed for task {name!r}")
+        msg = f"{failed}/{total} run(s) failed for task {name!r}"
+        if finalize_failed:
+            msg += "; finalize also failed (see the log above)"
+        raise task.TaskError(msg)
 
 
-def load_tasks() -> None:
-    """Import the ``tasks`` package so its modules register themselves."""
+def load_tasks(tasks_dir: Path | None = None) -> None:
+    """Import built-in and external task modules so they register themselves."""
     from autotasks import tasks  # noqa: F401  (local import avoids isort merging)
 
+    if tasks_dir is not None:
+        loader.load_external(tasks_dir)
 
-def available_tasks() -> dict[str, type[task.TaskBase]]:
-    """Load the built-in tasks and return the registry contents."""
-    load_tasks()
+
+def available_tasks(tasks_dir: Path | None = None) -> dict[str, type[task.TaskBase]]:
+    """Load tasks and return the registry contents."""
+    load_tasks(tasks_dir)
     return task.all_tasks()

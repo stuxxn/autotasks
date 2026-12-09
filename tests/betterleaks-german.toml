@@ -1,0 +1,146 @@
+title = "betterleaks German Passwort rules"
+description = "Detects the German 'Passwort' (and the synonym 'Kennwort') with mutations (case, separators, leetspeak), inflections (Passwörter, Passworts, Passwortes, passwoerter), and the abbreviations pw/pwd/kw. Rule 1 matches the term anywhere (comments, prose); rule 2 only on assignments and extracts the value as the secret."
+
+# NOTE: keywords are matched case-insensitively (gitleaks convention).
+# "wort"/"w0rt" guarantee prefilter coverage for every mutation of both
+# -wort families (incl. pass_wort, passw0rt, k3nn-wort); pw/pwd/kw cover
+# the abbreviations.
+# KNOWN TRADEOFF: the word-level rule has no leading \b so German compounds
+# (benutzerpasswort) are caught — which also matches rare words containing
+# "passwort" (e.g. Kompasswort). Use the assignment rule for precision.
+
+[[rules]]
+id = "german-passwort-word"
+description = "German Passwort/Kennwort, word-level: any occurrence incl. compounds (benutzerpasswort) and inflections"
+regex = '''(?i)(p[a@4]s{1,2}[\s_.\-]?w[o0ö]e?r[t7](?:e[rsn]?|s)?|k[e3]n{1,2}[\s_.\-]?w[o0ö]e?r[t7](?:e[rsn]?|s)?|\b(?:pw|pwd|kw)\b)(?:[^a-z]|$)'''
+valueGroup = 1
+keywords = ["wort", "w0rt", "pw", "pwd", "kw"]
+confidence = "low"
+tags = ["password", "german"]
+
+[[rules.tests]]
+name = "plain word in comment"
+input = "# das Passwort steht im Vault"
+expect = [{ secret = "Passwort" }]
+
+[[rules.tests]]
+name = "uppercase env key"
+input = "PASSWORT=hunter2"
+expect = [{ secret = "PASSWORT" }]
+
+[[rules.tests]]
+name = "leetspeak with separator"
+input = "p4ss_w0rt: hunter2"
+expect = [{ secret = "p4ss_w0rt" }]
+
+[[rules.tests]]
+name = "umlaut plural"
+input = "alle Passwörter rotieren"
+expect = [{ secret = "Passwörter" }]
+
+[[rules.tests]]
+name = "transliterated umlaut"
+input = "passwoerter.zip exportiert"
+expect = [{ secret = "passwoerter" }]
+
+[[rules.tests]]
+name = "genitive and plural s"
+input = "Das Passwortes und das Kennworts wegen"
+expect = [
+  { secret = "Passwortes" },
+  { secret = "Kennworts" },
+]
+
+[[rules.tests]]
+name = "kennwort mutations"
+input = "k3nn-wort and KENNWORT"
+expect = [{ secret = "k3nn-wort" }, { secret = "KENNWORT" }]
+
+[[rules.tests]]
+name = "compound word"
+input = "benutzerpasswort geaendert"
+expect = [{ secret = "passwort" }]
+
+[[rules.tests]]
+name = "abbreviation"
+input = 'pw = "hunter2"'
+expect = [{ secret = "pw" }]
+
+[[rules.tests]]
+name = "no match: figurative use"
+input = "das ist nur passwörtlich gemeint"
+expect = []
+
+[[rules.tests]]
+name = "no match: unrelated wort"
+input = "Antwort und Beispielwort"
+expect = []
+
+[[rules.tests]]
+name = "no match: english password"
+input = 'password = "hunter2"'
+expect = []
+
+[[rules.tests]]
+name = "no match: abbreviation needs boundary"
+input = "awk und awkware"
+expect = []
+
+[[rules.tests]]
+name = "no match: password with digit suffix is english"
+input = "password123"
+expect = []
+
+[[rules.tests]]
+name = "match: password with digit suffix stays german"
+input = "passwort123"
+expect = [{ secret = "passwort" }]
+
+[[rules]]
+id = "german-passwort-assignment"
+description = "German Passwort/Kennwort/PW as assigned value (key = value / key: value); reports the value"
+regex = '''(?i)(?:p[a@4]s{1,2}[\s_.\-]?w[o0ö]e?r[t7](?:e[rsn]?|s)?|k[e3]n{1,2}[\s_.\-]?w[o0ö]e?r[t7](?:e[rsn]?|s)?|\b(?:pw|pwd|kw)\b)\d*[ \t_\-]*["']?[=:][ \t]*["']?([^\s"',;]{4,})'''
+valueGroup = 1
+keywords = ["wort", "w0rt", "pw", "pwd", "kw"]
+confidence = "medium"
+tags = ["password", "german"]
+
+[[rules.tests]]
+name = "quoted assignment"
+input = 'pw = "hunter2"'
+expect = [{ secret = "hunter2" }]
+
+[[rules.tests]]
+name = "colon assignment"
+input = "PASSWORT: abc123def"
+expect = [{ secret = "abc123def" }]
+
+[[rules.tests]]
+name = "kennwort unquoted"
+input = "kennwort = supergeheim123"
+expect = [{ secret = "supergeheim123" }]
+
+[[rules.tests]]
+name = "json style"
+input = '{"passwort": "zx9v7Kq2Lm"}'
+expect = [{ secret = "zx9v7Kq2Lm" }]
+
+[[rules.tests]]
+name = "abbreviation assignment"
+input = "pwd='tr0ub4dor'"
+expect = [{ secret = "tr0ub4dor" }]
+
+[[rules.tests]]
+name = "digit-suffixed key"
+input = "passwort123 = hunter2"
+expect = [{ secret = "hunter2" }]
+
+[[rules.tests]]
+name = "no match: mention without assignment"
+input = "passwort vergessen?"
+expect = []
+
+[[rules.tests]]
+name = "no match: prose after colon-less word"
+input = "KW oder PW allein"
+expect = []

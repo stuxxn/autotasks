@@ -1,0 +1,4 @@
+/etc/hosts
+/etc/hostname
+/etc/NOT_THERE
+/etc/hostname

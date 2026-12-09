@@ -1,7 +1,8 @@
 # autotasks — overview and current state
 
-`autotasks` runs self-contained tasks in three phases — `setup`, `run`,
-`postprocess`. Tasks are Python modules that execute external tools (such as
+`autotasks` runs self-contained tasks in three per-run phases — `setup`,
+`run`, `postprocess` — plus a `finalize` phase that runs once per invocation
+after all runs. Tasks are Python modules that execute external tools (such as
 `betterleaks`), and user input is rendered through Jinja2 templates. See
 `architecture.md` for the original specification; this document describes what
 is implemented today.
@@ -24,12 +25,13 @@ is implemented today.
 ```
 src/autotasks/
 ├── cli.py         # App + meta launcher (global options); commands: list, run
-├── context.py     # Globals: workspace / config_path, set by the launcher
+├── context.py     # Globals: workspace / config_path / tasks_dir, set by the launcher
 ├── engine.py      # config-variable loading, parameter merging, phase orchestration
 ├── task.py        # TaskBase (inner pydantic Parameters model), registry,
 │                   #   TaskError / UnknownTaskError
 ├── executer.py    # ExecuterBase + LocalExecuter (async subprocess, streamed output)
 ├── target.py      # TargetTask + TargetParameters: target / target_file handling
+├── loader.py      # external tasks: import a --tasks-dir directory tree
 ├── core/tmpl.py   # Jinja2 helpers: render_string, render_file
 ├── dev.py         # development commands: dev-dummy, dev-async
 └── tasks/         # built-in tasks; importing a module registers it
@@ -118,8 +120,10 @@ class Scan(TaskBase["Scan.Parameters"]):
   template as a shell command line: `&&`, `|`, `>`, globs are interpreted,
   and arguments containing whitespace or metacharacters must be quoted in
   the template (e.g. `cat "{{ target_file }}"`).
-  `artifact` (relative paths resolve against the workspace) skips execution
-  when the file already exists, unless `--force` is set. Non-zero exit codes
+  `artifact` is itself a template (rendered like the command) naming the file
+  this command produces; a relative path resolves against the workspace when
+  the path as written does not exist. Execution is skipped when the artifact
+  already exists, unless `--force` is set. Non-zero exit codes
   raise `TaskError` unless `check=False`. A failing template render raises
   `TaskError` as well; an undefined variable additionally lists the context
   variables that are available.
@@ -128,8 +132,24 @@ class Scan(TaskBase["Scan.Parameters"]):
   `workspace_name`, `task_name`, `task_raw` = `{{ workspace }}/raw/{{ task_name }}`,
   `task_result` = `{{ workspace }}/results/{{ task_name }}`,
   `tmp` = `{{ workspace }}/tmp`) < phase exports.
+- **Filters**: custom Jinja2 filters are available in every template.
+  `filename` returns the final path component (`pathlib` `.name`), e.g.
+  `{{ target | filename }}` of `/etc/hosts` renders `hosts` — handy for
+  naming per-target artifacts.
 - **`self.export(name, value)`** makes a value from one phase available to
-  later templates.
+  later templates. String values are rendered eagerly in the current
+  context, so a path can be defined once (`self.export("report",
+  "{{ task_raw }}/out.json")`) and used in command templates and as the
+  `exec(..., artifact="{{ report }}")` argument alike.
+- **`finalize()`** — optional fourth phase, runs once per invocation. In a
+  multi-target fan-out it executes a single time after all runs (and their
+  postprocesses) complete, on the base instance: per-run values
+  (`{{ target }}`, per-run exports) are not visible — use the framework
+  directories (`{{ task_raw }}`, `{{ task_result }}`, `{{ tmp }}`), e.g. to
+  rebuild a summary from all reports in `task_raw`. Finalize also runs when
+  some runs failed (aggregating the results that exist); its own failure
+  fails the task. A plain non-fan-out run executes it as the fourth phase on
+  the same instance, exports included.
 - **Parameters** are fields of an inner pydantic `Parameters` model; tasks
   without parameters don't declare one. String values (from `--set` or
   config) are coerced to the field type by pydantic, and missing required or
@@ -162,6 +182,41 @@ class Scan(TaskBase["Scan.Parameters"]):
   honors `--dry-run`. `run(argv)` maps to `create_subprocess_exec` (no
   shell), `run_shell(command)` to `create_subprocess_shell`. Remote backends
   (e.g. SSH) plug into the same interface.
+
+## External tasks (a second repo)
+
+The engine ships only built-in demo tasks; real tasks live in their own
+repositories and are loaded from a directory, configured via the global
+`--tasks-dir` flag or `[autotasks] tasks_dir = "…"` in the config. Two
+layouts coexist inside the tasks root:
+
+- top-level `*.py` files are imported directly (tasks without helpers),
+- each subdirectory is one task and contributes its `task.py`; helpers
+  (shell scripts, Python modules, data) stick together with it:
+
+  ```
+  task-repo/
+  ├── hello.py                  ← top-level task
+  └── betterleaks/
+      ├── task.py               ← imported; holds the @register classes
+      ├── summarize.py          ← Python helper
+      └── prettify-results.sh   ← shell helper
+  ```
+
+- Reach helpers: shell/data helpers via the **`{{ task_dir }}`** context
+  variable (the directory the task module was imported from; built-ins get
+  their package directory), Python siblings via package-style imports —
+  `from . import summarize` or `from autotasks_ext.betterleaks import
+  summarize` — which work without `__init__.py` files and cannot collide
+  between task directories (each resolves under its own `autotasks_ext.*`
+  namespace). A working in-repo example lives in `tests/tasks-repo/`
+  (`--tasks-dir tests/tasks-repo`); try `run hello` and `run betterleaks`.
+- `_`-prefixed and dot-prefixed names are skipped; subdirectories without a
+  `task.py` are logged and ignored. Imports are cached, so re-loading is
+  cheap; task names must be globally unique — a duplicate is a load error.
+- Loading means executing Python from that directory (same trust as the
+  config file); import failures (syntax errors, exceptions at import time,
+  duplicate names) are reported as red one-line errors naming the file.
 
 ## Exit codes
 
