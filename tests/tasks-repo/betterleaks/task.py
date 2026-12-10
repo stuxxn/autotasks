@@ -19,6 +19,18 @@ class BetterLeaks(TargetTask["BetterLeaks.Parameters"]):
             check=False,
         )
 
+        for rule in self.parameters.rules:
+            self.export("rule", rule)
+            self.export(
+                "report",
+                "{{ task_raw }}/{{ target | filename }}-{{ rule | filename }}.json",
+            )
+            await self.exec(
+                "betterleaks git -f json -r {{ report }} -c {{ rule }} {{ target }}",
+                artifact="{{ report }}",
+                check=False,
+            )
+
     async def finalize(self) -> None:
         # Runs ONCE after all fan-out runs (base context, no per-run values):
         # rebuilds summary.txt from every report in task_raw — race-free by

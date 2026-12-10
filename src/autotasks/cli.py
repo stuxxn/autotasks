@@ -133,7 +133,10 @@ OverrideList = Annotated[
     list[str] | None,
     Parameter(
         "--set",
-        help="Override a task parameter: --set key=value (repeatable).",
+        help=(
+            "Override a task parameter: --set key=value (repeatable);"
+            " non-string parameters take JSON, e.g. --set 'rules=[\"a.toml\"]'."
+        ),
     ),
 ]
 TargetArg = Annotated[

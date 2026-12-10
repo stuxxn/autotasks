@@ -12,8 +12,13 @@ import asyncio
 import logging
 import shlex
 from abc import ABC, abstractmethod
+from typing import Final
 
 _LOGGER = logging.getLogger(__name__)
+
+# Prefix for streamed command output lines, setting tool output apart from
+# autotasks' own log lines.
+_OUTPUT_PREFIX: Final[str] = "  |  "
 
 
 class ExecuterBase(ABC):
@@ -33,7 +38,10 @@ class LocalExecuter(ExecuterBase):
 
     ``run`` executes an argv directly (``create_subprocess_exec``), while
     ``run_shell`` hands a command line to a shell (``create_subprocess_shell``).
-    With ``dry_run`` enabled, commands are only logged, never executed.
+    Output (stdout and stderr, merged in stream order) is streamed line by
+    line, prefixed with ``_OUTPUT_PREFIX`` to set it apart from autotasks'
+    own log output. With ``dry_run`` enabled, commands are only logged,
+    never executed.
     """
 
     def __init__(self, dry_run: bool = False) -> None:
@@ -72,9 +80,10 @@ class LocalExecuter(ExecuterBase):
         return await self._stream_and_wait(process)
 
     async def _stream_and_wait(self, process: asyncio.subprocess.Process) -> int:
+        """Stream the merged output, wait, and return the exit code."""
         assert process.stdout is not None  # guaranteed by stdout=PIPE
         async for line in process.stdout:
-            print(line.decode(), end="")
+            print(f"{_OUTPUT_PREFIX}{line.decode(errors='replace')}", end="")
         code = await process.wait()
         _LOGGER.debug("exit code: %d", code)
         return code

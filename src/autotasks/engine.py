@@ -1,6 +1,7 @@
 """Task orchestration: resolve a task by name and run its phases."""
 
 import asyncio
+import json
 import logging
 import tomllib
 from collections.abc import Mapping, Sequence
@@ -34,6 +35,18 @@ def parse_overrides(pairs: Sequence[str]) -> dict[str, Any]:
             raise task.TaskError(f"invalid override {pair!r}; expected key=value")
         overrides[key] = value
     return overrides
+
+
+def _decode_override(value: str) -> Any:
+    """Decode a ``--set`` value as JSON, or keep it as the raw string.
+
+    Values that are not valid JSON (plain words, paths) pass through
+    unchanged so pydantic can coerce or reject them with a proper error.
+    """
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value
 
 
 def _load_variables(config_path: Path, task_name: str) -> dict[str, Any]:
@@ -73,8 +86,9 @@ async def prepare_task(
 ) -> task.TaskBase[Any]:
     """Resolve ``name``, merge parameters, construct, and prepare the task.
 
-    The ``Parameters`` model applies field defaults, coerces string values to
-    the declared types, and reports missing required fields. ``prepare()``
+    The ``Parameters`` model applies field defaults, validates the values
+    (``--set`` strings for non-``str`` parameters are decoded as JSON), and
+    reports missing required fields. ``prepare()``
     validates and materializes inputs (e.g. the target file) — with
     ``dry_run=True`` nothing is written.
     """
@@ -93,7 +107,18 @@ async def prepare_task(
             f"unknown parameter(s) for task {name!r}: {', '.join(unknown)}"
         )
 
-    values = {**param_values, **overrides}
+    # `--set` values arrive as strings; decode them as JSON unless the
+    # parameter is a plain string, so lists, numbers, booleans and null can
+    # be passed on the command line. Config-file values are already typed,
+    # and non-string overrides (fan-out targets) pass through untouched.
+    coerced = {
+        key: _decode_override(value)
+        if isinstance(value, str) and fields[key].annotation is not str
+        else value
+        for key, value in overrides.items()
+    }
+
+    values = {**param_values, **coerced}
     try:
         parameters = cls.Parameters(**values)
     except ValidationError as error:
@@ -118,13 +143,13 @@ async def prepare_task(
 
 async def _run_phase(instance: task.TaskBase, name: str, phase: str) -> None:
     """Run a single phase, logging start and success."""
-    _LOGGER.info("[%s] ▶ %s", name, phase)
+    _LOGGER.debug("[%s] ▶ %s", name, phase)
     try:
         await getattr(instance, phase)()
     except (task.TaskError, OSError) as error:
         msg = f"phase {phase!r} failed: {error}"
         raise task.TaskError(msg) from error
-    _LOGGER.info("[%s] ✓ %s", name, phase)
+    _LOGGER.debug("[%s] ✓ %s", name, phase)
 
 
 async def _run_phases(instance: task.TaskBase, name: str) -> None:

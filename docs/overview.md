@@ -57,7 +57,8 @@ Commands:
 
 - `autotasks list` — rich table of registered tasks with their parameters.
 - `autotasks run NAME` — run a task; `--set key=value` (repeatable) overrides
-  parameters, `--target` / `-t` and `--target-file` / `-T` feed target-taking
+  parameters — non-string parameters take JSON (`--set 'rules=["a.toml"]'`),
+  `--target` / `-t` and `--target-file` / `-T` feed target-taking
   tasks, `--dry-run` only logs commands and `--force` re-executes commands
   whose artifacts already exist (both also settable in `[autotasks.run]`).
   `--parallel N` runs up to N fan-out target runs concurrently (default 1 =
@@ -151,9 +152,12 @@ class Scan(TaskBase["Scan.Parameters"]):
   fails the task. A plain non-fan-out run executes it as the fourth phase on
   the same instance, exports included.
 - **Parameters** are fields of an inner pydantic `Parameters` model; tasks
-  without parameters don't declare one. String values (from `--set` or
-  config) are coerced to the field type by pydantic, and missing required or
-  invalid values fail with a clear error before the task runs. Subscripting
+  without parameters don't declare one. Values are validated by pydantic
+  before the task runs: config-file values arrive typed (TOML), while
+  `--set` strings for non-`str` parameters are decoded as JSON
+  (`--set 'rules=["a.toml"]'`, `--set threads=8`, `--set flag=true`); a value
+  that is not valid JSON stays a raw string (`str` parameters always do), and
+  missing required or invalid values fail with a clear error. Subscripting
   the base class (`TaskBase["Scan.Parameters"]`) is optional — it only gives
   typed access to `self.parameters.<field>` under strict type checking.
 - **`TargetTask`** (base class) adds `target` / `target_file` (exactly one
@@ -180,8 +184,11 @@ class Scan(TaskBase["Scan.Parameters"]):
 - **Executers**: tasks receive an `ExecuterBase` instance; `LocalExecuter`
   runs commands via `asyncio` subprocesses with live output streaming and
   honors `--dry-run`. `run(argv)` maps to `create_subprocess_exec` (no
-  shell), `run_shell(command)` to `create_subprocess_shell`. Remote backends
-  (e.g. SSH) plug into the same interface.
+  shell), `run_shell(command)` to `create_subprocess_shell`. Output (stdout
+  and stderr merged, in stream order) is streamed line by line, prefixed
+  with `  |  ` (`_OUTPUT_PREFIX` in `executer.py`) to set it apart from
+  autotasks' own log output. Remote backends (e.g. SSH) plug into the same
+  interface.
 
 ## External tasks (a second repo)
 
